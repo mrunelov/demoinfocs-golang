@@ -35,6 +35,8 @@ type Reader struct {
 	timeout time.Duration
 }
 
+var missingDelta = errors.New("Failed to fetch delta")
+
 func (c *Reader) Read(p []byte) (n int, err error) {
 	n, err = c.buf.Read(p)
 
@@ -42,16 +44,8 @@ func (c *Reader) Read(p []byte) (n int, err error) {
 	backoff := time.Second
 
 	for n < len(p) && errors.Is(err, io.EOF) {
-		deltaUrl := c.baseUrl + fmt.Sprintf("/%d/delta", c.frag)
-
-		deltaResp, err := http.Get(deltaUrl)
-		if err != nil {
-			return n, fmt.Errorf("failed to get %q: %w", deltaUrl, err)
-		}
-
-		defer deltaResp.Body.Close()
-
-		if deltaResp.StatusCode != http.StatusOK {
+		fetchErr := c.fetchDelta()
+		if errors.Is(fetchErr, missingDelta) {
 			time.Sleep(backoff)
 
 			backoff = time.Duration(float64(backoff) * 1.5)
@@ -62,17 +56,15 @@ func (c *Reader) Read(p []byte) (n int, err error) {
 			}
 
 			continue
+		} else if fetchErr != nil {
+			return n, fetchErr
 		}
+		// reset backoff and nFails on success
+		backoff = time.Second
+		nFails = 0
 
-		_, err = io.Copy(&c.buf, deltaResp.Body)
-		if err != nil {
-			return n, fmt.Errorf("failed to read response from %q: %w", deltaUrl, err)
-		}
-
-		c.frag++
-		backoff = time.Second // reset backoff on success
-
-		n2, err := c.buf.Read(p[n:])
+		var n2 int
+		n2, err = c.buf.Read(p[n:])
 		n += n2
 	}
 
@@ -81,6 +73,27 @@ func (c *Reader) Read(p []byte) (n int, err error) {
 	}
 
 	return n, err
+}
+
+func (c *Reader) fetchDelta() error {
+	deltaUrl := c.baseUrl + fmt.Sprintf("/%d/delta", c.frag)
+	deltaResp, err := http.Get(deltaUrl)
+	if err != nil {
+		return fmt.Errorf("failed to get %q: %w", deltaUrl, err)
+	}
+	defer deltaResp.Body.Close()
+	if deltaResp.StatusCode != http.StatusOK {
+		return missingDelta
+	}
+	n, err := io.Copy(&c.buf, deltaResp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read response from %q: %w", deltaUrl, err)
+	}
+	if n == 0 {
+		return missingDelta
+	}
+	c.frag++
+	return nil
 }
 
 // NewReader creates a new CSTV reader.
